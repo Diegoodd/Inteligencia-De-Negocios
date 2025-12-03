@@ -1,0 +1,176 @@
+0. CREAR LA BASE DE DATOS
+USE DW_MuebleriaAlbarran;
+GO
+
+CREATE TABLE DimCliente (
+    IdCliente INT PRIMARY KEY,
+    Nombre NVARCHAR(100),
+    Ciudad NVARCHAR(50),
+    Region NVARCHAR(50),
+    Genero NVARCHAR(10)
+);
+
+CREATE TABLE DimProducto (
+    IdProducto INT PRIMARY KEY,
+    Nombre NVARCHAR(100),
+    Categoria NVARCHAR(50),
+    Marca NVARCHAR(50),
+    Precio DECIMAL(10,2)
+);
+
+CREATE TABLE DimEmpleado (
+    IdEmpleado INT PRIMARY KEY,
+    Nombre NVARCHAR(100),
+    Cargo NVARCHAR(50),
+    IdSucursal INT
+);
+
+CREATE TABLE DimSucursal (
+    IdSucursal INT PRIMARY KEY,
+    NombreSucursal NVARCHAR(100),
+    Ciudad NVARCHAR(50),
+    Region NVARCHAR(50)
+);
+
+CREATE TABLE DimFecha (
+    IdFecha INT PRIMARY KEY,
+    Fecha DATE,
+    Dia INT,
+    Mes INT,
+    Anio INT,
+    Trimestre INT
+);
+
+CREATE TABLE FactVentas (
+    IdVenta INT PRIMARY KEY,
+    IdCliente INT,
+    IdProducto INT,
+    IdEmpleado INT,
+    IdSucursal INT,
+    IdFecha INT,
+    Cantidad INT,
+    TotalVenta DECIMAL(10,2),
+    Descuento DECIMAL(10,2),
+    FOREIGN KEY (IdCliente) REFERENCES DimCliente(IdCliente),
+    FOREIGN KEY (IdProducto) REFERENCES DimProducto(IdProducto),
+    FOREIGN KEY (IdEmpleado) REFERENCES DimEmpleado(IdEmpleado),
+    FOREIGN KEY (IdSucursal) REFERENCES DimSucursal(IdSucursal),
+    FOREIGN KEY (IdFecha) REFERENCES DimFecha(IdFecha)
+);
+
+
+SELECT name FROM sys.tables;
+
+Codigos SSIS
+
+1.Tarea LIMPIAR
+/* 1) Borrar HECHOS primero (para liberar FKs) */
+DELETE FROM dbo.FactVentas;
+
+/* 2) Borrar DIMENSIONES */
+DELETE FROM dbo.DimCliente;
+DELETE FROM dbo.DimProducto;
+DELETE FROM dbo.DimSucursal;
+DELETE FROM dbo.DimEmpleado;
+DELETE FROM dbo.DimFecha;   -- si no tiene IDENTITY igual se puede borrar
+
+/* 3) RESEED de identidades (solo si las tablas tienen IDENTITY) */
+IF EXISTS (SELECT 1 FROM sys.identity_columns WHERE [object_id] = OBJECT_ID('dbo.DimCliente'))
+    DBCC CHECKIDENT ('dbo.DimCliente', RESEED, 0);
+
+IF EXISTS (SELECT 1 FROM sys.identity_columns WHERE [object_id] = OBJECT_ID('dbo.DimProducto'))
+    DBCC CHECKIDENT ('dbo.DimProducto', RESEED, 0);
+
+IF EXISTS (SELECT 1 FROM sys.identity_columns WHERE [object_id] = OBJECT_ID('dbo.DimSucursal'))
+    DBCC CHECKIDENT ('dbo.DimSucursal', RESEED, 0);
+
+IF EXISTS (SELECT 1 FROM sys.identity_columns WHERE [object_id] = OBJECT_ID('dbo.DimEmpleado'))
+    DBCC CHECKIDENT ('dbo.DimEmpleado', RESEED, 0);
+
+/* Normalmente DimFecha no es IDENTITY, por eso no se reseedea.
+   Si SÍ lo es, descomenta la línea siguiente:
+-- DBCC CHECKIDENT ('dbo.DimFecha', RESEED, 0);
+*/ 
+2. SOURCE DIM CLIENTE
+SELECT
+    CAST(c.cliente_id AS INT)                         AS IdCliente,
+    LTRIM(RTRIM(CONCAT(c.nombre, ' ', c.appaterno, ' ', c.apmaterno))) AS Nombre,
+    CAST(NULL AS NVARCHAR(50))                        AS Ciudad,   -- o 'Desconocida'
+    CAST(NULL AS NVARCHAR(50))                        AS Region,   -- o 'Desconocida'
+    CASE UPPER(LTRIM(RTRIM(c.sexo)))
+        WHEN 'M' THEN N'Masculino'
+        WHEN 'F' THEN N'Femenino'
+        ELSE N'No informado'
+    END                                               AS Genero
+FROM dbo.clientes c
+WHERE c.cliente_id IS NOT NULL;
+3. SOURCE DIM EMPLEADO
+SELECT DISTINCT
+    CONVERT(INT, e.empleado_id) AS IdEmpleado,
+    LTRIM(RTRIM(
+        REPLACE(
+            ISNULL(e.nombre,'') + ' ' + ISNULL(e.appaterno,'') + ' ' + ISNULL(e.apmaterno,''),
+            '  ',' '
+        )
+    )) AS Nombre,
+    LTRIM(RTRIM(ISNULL(cg.nombre, N'Sin cargo'))) AS Cargo,  -- <── aquí va cg.nombre
+    CAST(NULL AS INT) AS IdSucursal
+FROM dbo.empleados e
+LEFT JOIN dbo.cargos cg
+       ON cg.cargo_id = e.cargo_id
+WHERE e.empleado_id IS NOT NULL;
+
+4. SOURCE DIM FECHA
+SELECT DISTINCT
+    CAST(CONVERT(char(8), v.fecha, 112) AS INT) AS IdFecha,   -- yyyymmdd
+    CAST(v.fecha AS date)                  AS Fecha,
+    DATEPART(DAY,   v.fecha)               AS Dia,
+    DATEPART(MONTH, v.fecha)               AS Mes,
+    DATEPART(YEAR,  v.fecha)               AS Anio,
+    DATEPART(QUARTER, v.fecha)             AS Trimestre
+FROM dbo.ventas v
+WHERE v.fecha IS NOT NULL;
+
+5. SOURCE DIMPRODUCTO
+SELECT DISTINCT
+    CAST(p.producto_id AS INT)        AS IdProducto,
+    LTRIM(RTRIM(p.nombre))            AS Nombre,
+    COALESCE(cat.categoria, N'Sin categoria') AS Categoria,
+    N'Generica'                       AS Marca,
+    CAST(p.precio AS DECIMAL(18,2))   AS Precio
+FROM dbo.productos p
+LEFT JOIN dbo.categorias cat
+       ON cat.categoria_id = p.categoria_id;
+
+ 
+6. SOURCE DIMSUCURSAL
+SELECT
+    CAST(s.sucursal_id AS INT)         AS IdSucursal,
+    LTRIM(RTRIM(s.sucursal))           AS NombreSucursal,
+    LTRIM(RTRIM(coalesce(cm.comuna, 'Desconocida'))) AS Ciudad,
+    CAST(NULL AS NVARCHAR(50))         AS Region   -- si tienes tabla de regiones, cámbiala aquí
+FROM dbo.sucursales s
+LEFT JOIN dbo.comunas cm
+       ON cm.comuna_id = s.comuna_id   -- ajusta si tu FK tiene otro nombre
+WHERE s.sucursal_id IS NOT NULL;
+
+7. SOURCE FACTVENTAS
+SELECT
+    -- Id único por línea de detalle
+    CONVERT(BIGINT, v.venta_id) * 1000
+      + ROW_NUMBER() OVER (
+            PARTITION BY v.venta_id
+            ORDER BY dv.producto_id, dv.precio_unitario, dv.cantidad
+        )                                   AS IdVenta,
+
+    CONVERT(INT, v.cliente_id)              AS IdCliente,
+    CONVERT(INT, dv.producto_id)            AS IdProducto,
+    CONVERT(INT, v.vendedor_id)             AS IdEmpleado,
+    CONVERT(INT, v.sucursal_id)             AS IdSucursal,
+    CONVERT(INT, CONVERT(char(8), v.fecha, 112))  AS IdFecha,   -- yyyymmdd
+    CONVERT(INT, dv.cantidad)               AS Cantidad,
+    CONVERT(DECIMAL(18,2), dv.cantidad * dv.precio_unitario) AS TotalVenta,
+    CONVERT(DECIMAL(18,2), 0)               AS Descuento
+FROM dbo.ventas v
+JOIN dbo.detalle_ventas dv
+  ON dv.venta_id = v.venta_id;
